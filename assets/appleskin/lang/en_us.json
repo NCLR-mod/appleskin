@@ -1,0 +1,14 @@
+{
+  "appleskin.setting.saturation": "Show saturation overlay",
+  "appleskin.setting.saturation.tooltip": "Draw a gold tint over the hunger bar for the saturation it can still restore.",
+  "appleskin.setting.exhaustion": "Show exhaustion overlay",
+  "appleskin.setting.exhaustion.tooltip": "Draw a small bar under the hunger icons showing how close the next lost hunger point is.",
+  "appleskin.setting.tooltip": "Food values in tooltips",
+  "appleskin.setting.tooltip.tooltip": "Add every food's nutrition and saturation to its tooltip.",
+  "appleskin.setting.preview": "Held-food preview",
+  "appleskin.setting.preview.tooltip": "Preview the hunger and saturation the held food would restore, beside the hunger bar.",
+  "appleskin.setting.health": "Health restoration preview",
+  "appleskin.setting.health.tooltip": "Outline over the health bar the health the held food would restore.",
+  "appleskin.setting.debug": "Food debug info",
+  "appleskin.setting.debug.tooltip": "Show hunger, saturation and exhaustion in the F3 debug overlay."
+}

@@ -1,0 +1,15 @@
+id = "appleskin"
+name = "AppleSkin"
+version = "0.4.2"
+description = "Food-value HUD and tooltip overlay: saturation and exhaustion bars over the hunger bar, and every food's nutrition and saturation in its tooltip. A port of squeek502's AppleSkin to the Horizon mod API."
+authors = ["AppleSkin port for Horizon"]
+license = "Unlicense"
+credits = "Original AppleSkin by squeek502; ported to Horizon."
+homepage = "https://github.com/squeek502/AppleSkin"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[wasm]
+sha512 = "84c21b68f5060a523915892c345acba04eff13aada4e03aa9e4c26d5b4ad6384645867103cc7a09614abd4f4d18304009637e301372a9d3633d2c841b19665f0"
+toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

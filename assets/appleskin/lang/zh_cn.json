@@ -1,0 +1,14 @@
+{
+  "appleskin.setting.saturation": "显示饱和值覆盖层",
+  "appleskin.setting.saturation.tooltip": "在饥饿条上画一层金色，表示还能恢复的饱和值。",
+  "appleskin.setting.exhaustion": "显示消耗值覆盖层",
+  "appleskin.setting.exhaustion.tooltip": "在饥饿图标下方画一条小进度，表示距离下一个饥饿点的消耗进度。",
+  "appleskin.setting.tooltip": "在提示框显示食物数值",
+  "appleskin.setting.tooltip.tooltip": "在每种食物的提示框里加上它的饥饿值与饱和值。",
+  "appleskin.setting.preview": "手持食物预览",
+  "appleskin.setting.preview.tooltip": "在饥饿条旁预览手中食物能恢复的饥饿值与饱和值。",
+  "appleskin.setting.health": "生命恢复预览",
+  "appleskin.setting.health.tooltip": "在生命条上标出手中食物能恢复的生命值。",
+  "appleskin.setting.debug": "食物调试信息",
+  "appleskin.setting.debug.tooltip": "在 F3 调试界面显示饥饿值、饱和值与消耗值。"
+}
