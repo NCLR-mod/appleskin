@@ -23,8 +23,9 @@
 //! `HUDOverlayEvent` and `TooltipOverlayEvent`: other mods can adjust food
 //! values or cancel an overlay via `ClientHost::emit_mod_event`.
 use mod_api::{
-    ClientHost, DrawContext, GuiRenderPostEvent, Hooks, ItemStack, ItemTooltipEvent, Registrar,
-    RegistrationContext, SettingSpec, Text,
+    ClientHost, ClientPacketBodyEvent, DrawContext, GuiRenderPostEvent, Hooks, ItemStack,
+    ItemTooltipEvent, Registrar, RegistrationContext, RenderTooltipPreEvent, SettingSpec, Text,
+    TooltipElement,
 };
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,14 +33,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The mod's id, used to read its own enabled state.
 const ID: &str = "appleskin";
 
-/// AppleSkin's own `icons.png`, first row: four 9x9 saturation fills at 25%,
-/// 50%, 75% and 100%, laid out side by side as 36x9 RGBA. Their outline is
-/// transparent, so they sit inside the hunger icon's meat instead of covering
-/// it, which is what makes the gold look embedded rather than a flat layer.
-/// Decoded from squeek502/AppleSkin (Unlicense).
-const SAT_OVERLAY: &[u8] = include_bytes!("sat_overlay.bin");
-const SAT_OVERLAY_W: u32 = 36;
-const SAT_OVERLAY_H: u32 = 9;
+/// AppleSkin's own `icons.png`, decoded from squeek502/AppleSkin (Unlicense)
+/// as 160x44 RGBA covering: row 0 = four 9x9 saturation fills (25/50/75/100%),
+/// row 2 (y=18) = the 81x9 exhaustion bar, rows 3-4 (y=27/36) = the tooltip
+/// hunger shanks, containers and saturation icons (positive/negative).
+const SAT_OVERLAY: &[u8] = include_bytes!("icons.bin");
+const SAT_OVERLAY_W: u32 = 160;
+const SAT_OVERLAY_H: u32 = 44;
 
 /// The sprite `mod_image` publishes and `DrawContext::sprite` draws.
 const MOD_IMAGE_SPRITE: &str = "horizon/modimage";
@@ -58,6 +58,40 @@ const TOOLTIP_ALWAYS: &str = "show_food_values_in_tooltip_always";
 const OFFHAND: &str = "show_food_values_hud_overlay_when_offhand";
 const VANILLA_ANIM: &str = "show_vanilla_animations_overlay";
 const FLASH_ALPHA: &str = "max_hud_overlay_flash_alpha";
+/// Fallback for servers that do not negotiate `horizon:food_sync`: assume a
+/// non-peaceful world with natural regeneration enabled.
+const ASSUME_SURVIVAL: &str = "assume_survival_rules";
+
+/// Colour markers for the two tooltip icon rows. Empty text rows carry them
+/// through `item_tooltip` so `render_tooltip_pre` can draw the real icons at
+/// the right line without cancelling the engine's tooltip layout.
+const HUNGER_ROW_COLOR: u32 = 0xFF00FF01;
+const SATURATION_ROW_COLOR: u32 = 0xFF00FF02;
+
+/// The food values of the stack whose tooltip is being laid out.
+#[derive(Clone)]
+struct TooltipIcon {
+    id: String,
+    nutrition: i32,
+    saturation_increment: f32,
+    rotten: bool,
+}
+static TOOLTIP_ICON: std::sync::Mutex<Option<TooltipIcon>> = std::sync::Mutex::new(None);
+
+/// Food state decoded directly from server custom payloads, so an engine that
+/// does not negotiate `horizon:food_sync` still gets live exhaustion and world
+/// rules whenever the server sends AppleSkin's own sync channels.
+#[derive(Clone, Copy, Default)]
+struct SyncedFood {
+    saturation: Option<f32>,
+    exhaustion: Option<f32>,
+    rules: Option<(bool, bool)>,
+}
+static SYNCED_FOOD: std::sync::Mutex<SyncedFood> = std::sync::Mutex::new(SyncedFood {
+    saturation: None,
+    exhaustion: None,
+    rules: None,
+});
 
 /// Effects whose presence in a food's `on_consume_effects` marks it rotten, as
 /// AppleSkin's `isRotten` checks against `EffectType.HARMFUL`.
@@ -373,10 +407,11 @@ impl AppleSkin {
     /// `SetHealth`, exhaustion from the engine's `horizon:player_food` channel.
     fn food(host: &dyn ClientHost) -> Option<Hunger> {
         let food = host.local_player()?.food(host)?;
+        let sync = *SYNCED_FOOD.lock().unwrap();
         Some(Hunger {
             level: food.level,
-            saturation: food.saturation,
-            exhaustion: food.exhaustion,
+            saturation: sync.saturation.unwrap_or(food.saturation),
+            exhaustion: sync.exhaustion.unwrap_or(food.exhaustion),
         })
     }
 
@@ -385,9 +420,11 @@ impl AppleSkin {
     /// `horizon:food_sync` delivers them to the client. On a server that does not
     /// negotiate the channel the rules are unknown, so the preview stays on.
     fn health_preview_allowed(host: &dyn ClientHost) -> bool {
-        match host.local_food_env() {
+        match SYNCED_FOOD.lock().unwrap().rules.or_else(|| host.local_food_env()) {
             Some((peaceful, natural_regen)) => !peaceful && natural_regen,
-            None => true,
+            // Off-engine fallback: disabled unless the player opts in, so a
+            // Peaceful server without food_sync does not show a false preview.
+            None => Self::on(host, ASSUME_SURVIVAL, false),
         }
     }
 }
@@ -559,17 +596,23 @@ fn draw_saturation(
 /// Draws the exhaustion overlay: a row that drains toward the next point, so
 /// the player sees how close the next hunger point is.
 fn draw_exhaustion(draw: &mut dyn DrawContext, hunger: &Hunger) {
-    // On a server without `horizon:food_sync` the client reads 0; drawing an
-    // empty track there would leave a permanent bar that never moves.
+    // Upstream `drawExhaustionOverlay`: 81x9 from icons.png row 2, drawn from
+    // the right edge of the hunger bar leftwards behind the icons at 75% alpha.
     let remaining = hunger.exhaustion.clamp(0.0, 4.0);
     if remaining <= 0.0 {
         return;
     }
     let (right, top) = bar_geometry(draw);
-    let drained = 80.0 * (remaining / 4.0);
-    let x = icon_left(right, 9);
-    draw.fill([x, top + 9.0, 80.0, 2.0], 0xFF000000);
-    draw.fill([x, top + 9.0, drained, 2.0], 0xFFDDDDDD);
+    let width = (81.0 * (remaining / 4.0)).round();
+    if width <= 0.0 {
+        return;
+    }
+    let _ = draw.sprite(
+        MOD_IMAGE_SPRITE,
+        [81.0 - width, 18.0, width, 9.0],
+        [right - width, top, width, 9.0],
+        Some(0xC0FFFFFF),
+    );
 }
 
 /// The preview of what the held food would restore: outlined hunger icons, and
@@ -717,6 +760,11 @@ impl Hooks for AppleSkin {
             0.05,
             0.65,
         ));
+        let _ = registrar.register_setting(SettingSpec::toggle(
+            ASSUME_SURVIVAL,
+            "appleskin.setting.assume_survival",
+            false,
+        ));
     }
 
     /// Registers the F3 debug entry that shows hunger, saturation and
@@ -768,6 +816,10 @@ impl Hooks for AppleSkin {
         // Creative and spectator draw no hunger bar, so the overlays that sit on
         // it must not appear there either.
         if player.is_creative(host).unwrap_or(false) || player.is_spectator(host).unwrap_or(false) {
+            return;
+        }
+        // Upstream v3.0.9: hide the HUD overlays while riding a mount.
+        if player.entity().is_passenger(host).unwrap_or(false) {
             return;
         }
         let Some(hunger) = Self::food(host) else {
@@ -873,15 +925,24 @@ impl Hooks for AppleSkin {
         }
     }
 
-    /// Add AppleSkin's hunger and saturation bar rows to the tooltip. The
-    /// engine exposes tooltip lines as styled text only (no custom font glyph
-    /// callback), so the two icon rows use filled/half block characters with
-    /// AppleSkin's colours and `xN` overflow, plus the numeric summary.
+    /// Add AppleSkin's hunger and saturation bar rows to the tooltip. The two
+    /// icon rows are empty text lines marked with a colour; `render_tooltip_pre`
+    /// paints the real `icons.png` tiles over them at the exact line position.
     fn item_tooltip(&self, host: &dyn ClientHost, event: &mut ItemTooltipEvent<'_>) {
         if !Self::on(host, TOOLTIP, true) {
             return;
         }
-        if !Self::on(host, TOOLTIP_ALWAYS, true) && !event.advanced {
+        // Upstream 1.20.5+: `minecraft:tooltip_display.hide_tooltip` hides the
+        // whole tooltip, including AppleSkin's rows.
+        if !event.display.name_visible(event.creative) {
+            return;
+        }
+        // Upstream `showFoodValuesInTooltip` (SHIFT) and
+        // `showFoodValuesInTooltipAlways` are independent toggles.
+        if !Self::on(host, TOOLTIP_ALWAYS, true)
+            && !event.advanced
+            && !host.modifiers().shift()
+        {
             return;
         }
         let Some(values) = FoodValues::from_stack(host, event.stack) else {
@@ -896,6 +957,13 @@ impl Hooks for AppleSkin {
         if event_canceled(&host.emit_mod_event("appleskin:tooltip_overlay", &pre_payload)) {
             return;
         }
+        let icon = TooltipIcon {
+            id: event.stack.item().id(host).to_owned(),
+            nutrition: values.nutrition,
+            saturation_increment: values.saturation_increment(),
+            rotten: values.rotten,
+        };
+        *TOOLTIP_ICON.lock().unwrap() = Some(icon);
         // AppleSkin's `TooltipOverlayEvent.Render`: cancel the icon rows, keep the numbers.
         let render_payload = format!(
             r#"{{"phase":"render","nutrition":{},"saturation_increment":{}}}"#,
@@ -903,18 +971,8 @@ impl Hooks for AppleSkin {
             values.saturation_increment()
         );
         if !event_canceled(&host.emit_mod_event("appleskin:tooltip_overlay", &render_payload)) {
-            let hunger_colour = if values.rotten { 0xFF806020 } else { 0xFFFFA040 };
-            event.lines.push((
-                Text::literal(format!("饥饿 {}", bar(values.nutrition as f32, "▰", "▱"))),
-                hunger_colour,
-            ));
-            event.lines.push((
-                Text::literal(format!(
-                    "饱和 {}",
-                    bar(values.saturation_increment(), "▰", "▱")
-                )),
-                0xFFFFD700,
-            ));
+            event.lines.push((Text::literal(""), HUNGER_ROW_COLOR));
+            event.lines.push((Text::literal(""), SATURATION_ROW_COLOR));
             if values.rotten {
                 event.lines.push((Text::literal("腐坏食物"), 0xFF806020));
             }
@@ -927,6 +985,132 @@ impl Hooks for AppleSkin {
             )),
             0xFF9A9A9A,
         ));
+        // Upstream 1.20.5+: list the food's on-consume effects with their
+        // localized names, duration and amplifier.
+        for line in consumable_effect_lines(host, event.stack) {
+            event.lines.push((Text::literal(line), 0xFFAAAAAA));
+        }
+    }
+
+    /// Paints AppleSkin's `icons.png` tooltip rows over the two marker lines
+    /// left by `item_tooltip`, without cancelling the engine's tooltip layout.
+    fn render_tooltip_pre(
+        &self,
+        _host: &dyn ClientHost,
+        event: &mut RenderTooltipPreEvent<'_>,
+    ) -> mod_api::Flow {
+        let Some(stack) = event.stack else { return mod_api::Flow::Continue };
+        let Some(icon) = TOOLTIP_ICON.lock().unwrap().clone() else {
+            return mod_api::Flow::Continue;
+        };
+        if icon.id != stack.item().id(_host) {
+            return mod_api::Flow::Continue;
+        }
+        let mut height = 6.0f32;
+        let mut offset = 0.0f32;
+        let mut hunger_row = None;
+        let mut saturation_row = None;
+        for element in event.elements {
+            let line_h = match element {
+                TooltipElement::Text(_, color) => {
+                    if *color == HUNGER_ROW_COLOR {
+                        hunger_row = Some(offset);
+                    } else if *color == SATURATION_ROW_COLOR {
+                        saturation_row = Some(offset);
+                    }
+                    10.0
+                }
+                TooltipElement::Image(image) => image.size[1],
+            };
+            offset += line_h;
+            height += line_h;
+        }
+        // Reproduce the engine's tooltip positioner so the icons land on their
+        // marker lines for every screen layout.
+        let mut x = (event.place.x as f32 + 12.0).round();
+        let mut y = (event.place.y as f32 - 12.0).round();
+        let sw = event.screen_width as f32;
+        let sh = event.screen_height as f32;
+        if x + 96.0 > sw - 4.0 {
+            x = (x - 28.0 - 96.0).max(4.0);
+        }
+        if x + 96.0 > sw - 4.0 {
+            x = (sw - 96.0 - 4.0).max(4.0);
+        }
+        if y + height + 3.0 > sh {
+            y = sh - height - 3.0;
+        }
+        y = y.max(4.0);
+        if let Some(at) = hunger_row {
+            draw_tooltip_hunger_row(event.draw, &icon, x, y + at);
+        }
+        if let Some(at) = saturation_row {
+            draw_tooltip_saturation_row(event.draw, &icon, x, y + at);
+        }
+        mod_api::Flow::Continue
+    }
+
+    /// Decodes server custom payloads directly. This covers both Horizon's
+    /// `horizon:food_sync` (even when the engine did not negotiate it) and
+    /// upstream AppleSkin's Forge/Fabric sync channels, so exhaustion and the
+    /// Peaceful / natural-regeneration rules work on non-NCLR engines too.
+    fn client_packet_body(&self, _host: &mut dyn ClientHost, event: &mut ClientPacketBodyEvent<'_>) {
+        if event.packet.id.to_string() != "minecraft:custom_payload" {
+            return;
+        }
+        let mut r = PayloadReader::new(event.body);
+        let Some(channel) = r.string() else { return };
+        let data = r.rest();
+        if channel == "horizon:food_sync" && data.len() == 10 {
+            let (Ok(sat_bytes), Ok(exh_bytes)) = (
+                <[u8; 4]>::try_from(&data[0..4]),
+                <[u8; 4]>::try_from(&data[4..8]),
+            ) else { return };
+            let sat = f32::from_le_bytes(sat_bytes);
+            let exh = f32::from_le_bytes(exh_bytes);
+            if !sat.is_finite() || !(0.0..=20.0).contains(&sat)
+                || !exh.is_finite() || !(0.0..=40.0).contains(&exh)
+                || data[8] > 1 || data[9] > 1
+            {
+                return;
+            }
+            let mut sync = SYNCED_FOOD.lock().unwrap();
+            sync.saturation = Some(sat);
+            sync.exhaustion = Some(exh);
+            sync.rules = Some((data[8] == 1, data[9] == 1));
+            return;
+        }
+        let float = |data: &[u8]| -> Option<f32> {
+            if data.len() == 4 {
+                let Ok(bytes) = <[u8; 4]>::try_from(data) else { return None };
+                let v = f32::from_le_bytes(bytes);
+                v.is_finite().then_some(v)
+            } else {
+                None
+            }
+        };
+        let mut sync = SYNCED_FOOD.lock().unwrap();
+        match channel.as_str() {
+            // Forge 1.16's SimpleChannel: VarInt message id (1 = exhaustion,
+            // 2 = saturation) followed by one little-endian float.
+            "appleskin:sync" => {
+                let Some((id, rest)) = r_varint(data) else { return };
+                if let Some(value) = float(rest) {
+                    match id {
+                        1 => sync.exhaustion = Some(value),
+                        2 => sync.saturation = Some(value),
+                        _ => {}
+                    }
+                }
+            }
+            "appleskin:exhaustion" | "appleskin:exhaustion_sync" => {
+                if let Some(value) = float(data) { sync.exhaustion = Some(value); }
+            }
+            "appleskin:saturation" | "appleskin:saturation_sync" => {
+                if let Some(value) = float(data) { sync.saturation = Some(value); }
+            }
+            _ => {}
+        }
     }
 
     /// Update the preview while the player holds food in hand.
@@ -973,4 +1157,202 @@ impl Hooks for AppleSkin {
         }
         *self.preview.lock().unwrap() = held;
     }
+}
+
+/// The tooltip hunger icon offsets from AppleSkin's `TooltipOverlayHandler`.
+struct HungerOffsets {
+    negative: f32,
+    extra: f32,
+    normal: f32,
+    partial: f32,
+    missing: f32,
+    shank_missing_full: f32,
+    shank_missing_partial: f32,
+    shank_full: f32,
+    shank_partial: f32,
+}
+const NORMAL_HUNGER: HungerOffsets = HungerOffsets {
+    negative: 43.0, extra: 133.0, normal: 16.0, partial: 124.0, missing: 34.0,
+    shank_missing_full: 70.0, shank_missing_partial: 79.0,
+    shank_full: 52.0, shank_partial: 61.0,
+};
+const ROTTEN_HUNGER: HungerOffsets = HungerOffsets {
+    negative: 43.0, extra: 133.0, normal: 16.0, partial: 124.0, missing: 34.0,
+    shank_missing_full: 106.0, shank_missing_partial: 115.0,
+    shank_full: 88.0, shank_partial: 97.0,
+};
+
+fn draw_tooltip_hunger_row(draw: &mut dyn DrawContext, icon: &TooltipIcon, left: f32, y: f32) {
+    let bars = ((icon.nutrition.max(0) + 1) / 2).clamp(1, 10);
+    let off = if icon.rotten { &ROTTEN_HUNGER } else { &NORMAL_HUNGER };
+    let mut x = left + (bars - 1) as f32 * 9.0;
+    for i in (0..bars * 2).step_by(2) {
+        // The default hunger outline behind the food's own icons.
+        let shank_missing = if icon.nutrition - 1 == i {
+            off.shank_missing_partial
+        } else {
+            off.shank_missing_full
+        };
+        let _ = draw.sprite(
+            MOD_IMAGE_SPRITE,
+            [shank_missing, 27.0, 9.0, 9.0],
+            [x, y, 9.0, 9.0],
+            Some(0x40FFFFFF),
+        );
+        let u = if icon.nutrition < 0 {
+            off.negative
+        } else if icon.nutrition > i && icon.nutrition <= i + 2 {
+            off.extra
+        } else if icon.nutrition > i + 1 || icon.nutrition == 0 {
+            off.normal
+        } else if icon.nutrition == i + 1 {
+            off.partial
+        } else {
+            off.missing
+        };
+        let alpha = if u == off.missing && icon.nutrition > 0 { 0x80FFFFFF } else { 0xFFFFFFFF };
+        let _ = draw.sprite(
+            MOD_IMAGE_SPRITE,
+            [u, 27.0, 9.0, 9.0],
+            [x, y, 9.0, 9.0],
+            Some(alpha),
+        );
+        if icon.nutrition > i {
+            let full = if icon.nutrition - 1 == i { off.shank_partial } else { off.shank_full };
+            let _ = draw.sprite(
+                MOD_IMAGE_SPRITE,
+                [full, 27.0, 9.0, 9.0],
+                [x, y, 9.0, 9.0],
+                None,
+            );
+        }
+        x -= 9.0;
+    }
+    if icon.nutrition > 20 {
+        let label = format!("x{}", (icon.nutrition + 1) / 2);
+        draw.text(&label, [left + 96.0, y + 2.0], 0xFFAAAAAA, false);
+    }
+}
+
+fn draw_tooltip_saturation_row(draw: &mut dyn DrawContext, icon: &TooltipIcon, left: f32, y: f32) {
+    let abs = icon.saturation_increment.abs();
+    let bars = ((abs / 2.0).ceil() as i32).clamp(1, 10);
+    let v = if icon.saturation_increment >= 0.0 { 27.0 } else { 34.0 };
+    let mut x = left + (bars - 1) as f32 * 7.0;
+    for i in (0..bars * 2).step_by(2) {
+        let eff = (abs - i as f32) / 2.0;
+        let u = if eff >= 1.0 {
+            21.0
+        } else if eff > 0.5 {
+            14.0
+        } else if eff > 0.25 {
+            7.0
+        } else if eff > 0.0 {
+            0.0
+        } else {
+            28.0
+        };
+        let tint = if abs <= i as f32 { 0x80FFFFFF } else { 0xFFFFFFFF };
+        let _ = draw.sprite(
+            MOD_IMAGE_SPRITE,
+            [u, v, 7.0, 7.0],
+            [x, y + 1.0, 7.0, 7.0],
+            Some(tint),
+        );
+        x -= 7.0;
+    }
+    if abs > 20.0 {
+        let label = format!("x{}", (abs / 2.0).ceil() as i32);
+        draw.text(&label, [left + 76.0, y + 2.0], 0xFFAAAAAA, false);
+    }
+}
+
+/// Localized lines for the food's `on_consume_effects`, as upstream 1.20.5+
+/// lists them in the tooltip.
+fn consumable_effect_lines(host: &dyn ClientHost, stack: &ItemStack) -> Vec<String> {
+    let default = host.item_default_component(stack.item(), "minecraft:consumable");
+    let on_consume = stack
+        .components()
+        .and_then(|c| c.as_nbt().get(&"minecraft:consumable".into()))
+        .or(default.as_ref())
+        .and_then(|tag| tag.get("on_consume_effects"));
+    let Some(mod_api::Tag::List(entries)) = on_consume else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let mod_api::Tag::Compound(entry) = entry else { continue };
+        let Some(mod_api::Tag::String(kind)) = entry.get(&"type".into()) else { continue };
+        let kind = kind.to_string_lossy();
+        if kind != "apply_effects" && !kind.ends_with(":apply_effects") { continue; }
+        let Some(mod_api::Tag::List(effects)) = entry.get(&"effects".into()) else { continue };
+        for effect in effects {
+            let mod_api::Tag::Compound(effect) = effect else { continue };
+            let Some(mod_api::Tag::String(id)) = effect.get(&"id".into()) else { continue };
+            let id = id.to_string_lossy();
+            let key = id.strip_prefix("minecraft:").unwrap_or(&id);
+            let name = host
+                .translate(&format!("effect.minecraft.{key}"))
+                .unwrap_or_else(|| key.replace('_', " "));
+            let duration = effect.get(&"duration".into()).and_then(tag_number).unwrap_or(0.0) as i32;
+            let amplifier = effect.get(&"amplifier".into()).and_then(tag_number).unwrap_or(0.0) as i32;
+            let probability = effect.get(&"probability".into()).and_then(tag_number).unwrap_or(1.0);
+            let seconds = duration as f32 / 20.0;
+            let level = if amplifier > 0 {
+                format!(" {}", roman(amplifier + 1))
+            } else {
+                String::new()
+            };
+            let chance = if probability < 1.0 {
+                format!(", {:.0}%", probability * 100.0)
+            } else {
+                String::new()
+            };
+            out.push(format!("  {name}{level} ({seconds:.0}s{chance})"));
+        }
+    }
+    out
+}
+
+fn roman(n: i32) -> String {
+    match n.clamp(1, 10) {
+        1 => "I".into(), 2 => "II".into(), 3 => "III".into(), 4 => "IV".into(),
+        5 => "V".into(), 6 => "VI".into(), 7 => "VII".into(), 8 => "VIII".into(),
+        9 => "IX".into(), _ => "X".into(),
+    }
+}
+
+/// Minimal bounded reader for `minecraft:custom_payload` bodies (Ident + data).
+struct PayloadReader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+impl<'a> PayloadReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self { Self { bytes, at: 0 } }
+    fn varint(&mut self) -> Option<u32> {
+        let mut value = 0u32;
+        for shift in (0..35).step_by(7) {
+            let byte = *self.bytes.get(self.at)?;
+            self.at += 1;
+            value |= u32::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 { return Some(value); }
+        }
+        None
+    }
+    fn string(&mut self) -> Option<String> {
+        let len = self.varint()? as usize;
+        if len > 256 { return None; }
+        let raw = self.bytes.get(self.at..self.at + len)?;
+        self.at += len;
+        String::from_utf8(raw.to_vec()).ok()
+    }
+    fn rest(&self) -> &'a [u8] { &self.bytes[self.at..] }
+}
+fn r_varint(data: &[u8]) -> Option<(u32, &[u8])> {
+    let mut value = 0u32;
+    for (index, byte) in data.iter().enumerate().take(5) {
+        value |= u32::from(*byte & 0x7F) << (index * 7);
+        if *byte & 0x80 == 0 { return Some((value, &data[index + 1..])); }
+    }
+    None
 }

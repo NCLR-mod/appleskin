@@ -10,5 +10,15 @@
   "appleskin.setting.health": "Health restoration preview",
   "appleskin.setting.health.tooltip": "Outline over the health bar the health the held food would restore.",
   "appleskin.setting.debug": "Food debug info",
-  "appleskin.setting.debug.tooltip": "Show hunger, saturation and exhaustion in the F3 debug overlay."
+  "appleskin.setting.debug.tooltip": "Show hunger, saturation and exhaustion in the F3 debug overlay.",
+  "appleskin.setting.tooltip_always": "Always show food values in tooltips",
+  "appleskin.setting.tooltip_always.tooltip": "Show food values without holding SHIFT.",
+  "appleskin.setting.offhand": "Off-hand food preview",
+  "appleskin.setting.offhand.tooltip": "Preview food in the off-hand when the main hand is empty.",
+  "appleskin.setting.vanilla_animation": "Match vanilla HUD animations",
+  "appleskin.setting.vanilla_animation.tooltip": "Shake the overlays to match vanilla hunger and health animations.",
+  "appleskin.setting.flash_alpha": "Max overlay flash alpha",
+  "appleskin.setting.flash_alpha.tooltip": "Peak opacity of the held-food flashing icons (0.0–1.0).",
+  "appleskin.setting.assume_survival": "Assume survival rules without food sync",
+  "appleskin.setting.assume_survival.tooltip": "On servers without horizon:food_sync, assume non-Peaceful with natural regeneration enabled."
 }

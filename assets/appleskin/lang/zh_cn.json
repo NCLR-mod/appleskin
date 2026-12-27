@@ -10,5 +10,15 @@
   "appleskin.setting.health": "生命恢复预览",
   "appleskin.setting.health.tooltip": "在生命条上标出手中食物能恢复的生命值。",
   "appleskin.setting.debug": "食物调试信息",
-  "appleskin.setting.debug.tooltip": "在 F3 调试界面显示饥饿值、饱和值与消耗值。"
+  "appleskin.setting.debug.tooltip": "在 F3 调试界面显示饥饿值、饱和值与消耗值。",
+  "appleskin.setting.tooltip_always": "总是显示食物数值",
+  "appleskin.setting.tooltip_always.tooltip": "无需按住 SHIFT 就在提示框显示饥饿与饱和值。",
+  "appleskin.setting.offhand": "副手食物预览",
+  "appleskin.setting.offhand.tooltip": "主手没有食物时预览副手食物的恢复值。",
+  "appleskin.setting.vanilla_animation": "跟随原版 HUD 动画",
+  "appleskin.setting.vanilla_animation.tooltip": "让覆盖层跟随原版饥饿条与血条的抖动动画。",
+  "appleskin.setting.flash_alpha": "覆盖层最大闪烁透明度",
+  "appleskin.setting.flash_alpha.tooltip": "手持食物时闪烁图标的最高不透明度（0.0–1.0）。",
+  "appleskin.setting.assume_survival": "无同步时假定生存规则",
+  "appleskin.setting.assume_survival.tooltip": "在未协商 horizon:food_sync 的服务器上，假定非和平且开启自然再生。"
 }
